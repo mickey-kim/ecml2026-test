@@ -273,6 +273,40 @@ def run_episode(job):
     return batch, stats
 
 
+# ---------------------------------------------------------------------- terminal output
+STAGE_ICON = {"s0": "🟢", "s1": "🟡", "s2": "🟠", "s3": "🔴"}
+STAGE_DESC = {"s0": "열차 1~16대", "s1": "열차 16~48대", "s2": "열차 48~120대", "s3": "열차 120~300대"}
+
+
+def _bar(x, width=10):
+    x = min(max(x, 0.0), 1.0)
+    n = int(round(x * width))
+    return "█" * n + "·" * (width - n)
+
+
+def pretty_iter(ep, it, stage, promote_at, score, arr, win, n_win, ent, kl, vl, n_dec, sec):
+    goal = f"승급 {promote_at:.2f}" if promote_at <= 1.0 else "마지막 단계"
+    warn = []
+    if ent < 0.1:
+        warn.append("⚠️ 엔트로피 낮음")
+    if abs(kl) > 0.03:
+        warn.append("⚠️ KL 큼")
+    return (f"🚂 에피소드 {ep:>7,} │ {STAGE_ICON.get(stage, '')} {stage} │ "
+            f"🎯 점수 {score:.3f} │ 🏁 도착 {arr * 100:5.1f}% {_bar(arr)} │ "
+            f"📈 최근{n_win}판 {win:.3f} ({goal}) │ "
+            f"🎲 엔트로피 {ent:.2f} · KL {kl:+.4f} · 가치손실 {vl:.3f} │ 🧩 결정 {n_dec:,} │ ⏱ {sec:.0f}s"
+            + (" │ " + " ".join(warn) if warn else ""))
+
+
+def pretty_val(ep, score, arr, per, sec, best):
+    return ("━" * 100 + "\n"
+            f"✅ 검증 (제출 방식, env 12개) │ 에피소드 {ep:,} │ 🎯 점수 {score:.3f} │ 🏁 도착 {arr * 100:.1f}% {_bar(arr)} │ ⏱ {sec:.0f}s"
+            + ("  🏆 최고 기록! 체크포인트 저장" if best else "") + "\n"
+            f"   env별 점수 │ " + " │ ".join(f"{STAGE_ICON[k]} {k}: " + " ".join(f"{x:.2f}" for x in per[3 * i:3 * i + 3])
+                                       for i, k in enumerate(("s0", "s1", "s2", "s3"))) + "\n"
+            + "━" * 100)
+
+
 # ---------------------------------------------------------------------- learner
 def sample_env(stage_idx, rng, exclude=frozenset()):
     _, specs, _ = STAGES[stage_idx]
@@ -329,7 +363,7 @@ def main():
             opt.load_state_dict(ck["opt"])
         stage_idx, it0 = ck.get("stage_idx", 0), ck.get("iter", 0)
         best_val = ck.get("best_val", -1e9)
-        print(f"resumed {ckpt_path} stage={stage_idx} iter={it0} best_val={best_val:.3f}")
+        print(f"🔁 이어서 학습: {ckpt_path} │ 단계 {STAGES[stage_idx][0]} │ 에피소드 {it0 * args.episodes_per_iter:,} │ 최고 검증 {best_val:.3f}")
     else:
         best_val = -1e9
         if args.init:
@@ -343,7 +377,9 @@ def main():
     window = deque(maxlen=60)
     val_files = _val_files()
     val_set = frozenset(val_files)
-    print(f"validation envs ({len(val_files)}): " + ", ".join(os.path.basename(f) for f in val_files), flush=True)
+    print(f"🧪 검증 env {len(val_files)}개 (학습에 안 씀): " + ", ".join(os.path.basename(f).split("_scene")[0] for f in val_files), flush=True)
+    print(f"🚀 학습 시작 │ 태그 {args.tag} │ 워커 {args.workers} │ 반복당 {args.episodes_per_iter}판 │ "
+          f"목표 {args.iters * args.episodes_per_iter:,}판 │ γ {args.gamma} λ {args.lam} │ 대기비용 {args.idle_cost} │ 책임 {args.blame}", flush=True)
     ctx = get_context("spawn")
     log = open(os.path.join(CKPT_DIR, f"train_{args.tag}.log"), "a")
 
@@ -353,7 +389,7 @@ def main():
             avail = _mem_available_gb()
             if avail < args.min_free_gb:
                 msg = f"!!! only {avail:.1f} GB RAM available (< {args.min_free_gb}), stopping cleanly; resume with --resume"
-                print(msg, flush=True)
+                print(f"🛑 메모리 부족: 여유 {avail:.1f}GB (< {args.min_free_gb}GB) → 안전하게 멈춤. --resume 으로 이어서 학습하세요", flush=True)
                 log.write(msg + "\n"); log.flush()
                 break
             sd = {k: v.detach().cpu() for k, v in model.state_dict().items()}
@@ -406,7 +442,9 @@ def main():
             msg = (f"it {it:5d} {STAGES[stage_idx][0]} score {mean_score:.3f} arr {mean_arr:.3f} win {wmean:.3f} "
                    f"N {N:6d} ec {ent_coef:.3f} pl {pl_sum/n_mb:+.4f} vl {vl_sum/n_mb:.4f} ent {ent_sum/n_mb:.3f} kl {kl_sum/n_mb:+.4f} "
                    f"roll {t_roll:.0f}s tot {time.time()-t0:.0f}s")
-            print(msg, flush=True)
+            ep_done = (it + 1) * args.episodes_per_iter
+            print(pretty_iter(ep_done, it, STAGES[stage_idx][0], STAGES[stage_idx][2], mean_score, mean_arr, wmean,
+                              len(window), ent_sum / n_mb, kl_sum / n_mb, vl_sum / n_mb, N, time.time() - t0), flush=True)
             log.write(msg + "\n"); log.flush()
 
             # deterministic validation on fixed held-out envs (argmax + holds, exactly like the submission)
@@ -420,15 +458,18 @@ def main():
                 varr = float(np.mean([v["arrived"] for v in vstats]))
                 per = " ".join(f"{v['score']:.2f}" for v in vstats)
                 val_msg = f"VAL it {it:5d} score {vscore:.3f} arr {varr:.3f} [{per}] {time.time()-tv:.0f}s"
-                if vscore > best_val:
+                is_best = vscore > best_val
+                if is_best:
                     best_val = vscore
                     val_msg += " *best*"
+                val_pretty = pretty_val((it + 1) * args.episodes_per_iter, vscore, varr,
+                                        [round(v["score"], 2) for v in vstats], time.time() - tv, is_best)
 
             ck = dict(model=model.state_dict(), opt=opt.state_dict(), stage_idx=stage_idx, iter=it + 1,
                       window_score=wmean, best_val=best_val, args=vars(args))
             torch.save(ck, ckpt_path)
             if val_msg is not None:
-                print(val_msg, flush=True)
+                print(val_pretty, flush=True)
                 log.write(val_msg + "\n"); log.flush()
                 if val_msg.endswith("*best*"):
                     torch.save(ck, os.path.join(CKPT_DIR, f"checkpoint_{args.tag}_best.pt"))
@@ -440,7 +481,9 @@ def main():
                 if any(glob.glob(g) for g, _ in STAGES[nxt][1] if "/s" in g and g.endswith(f"s{nxt}/*.pkl")):
                     stage_idx = nxt
                     window.clear()
-                    print(f"=== promote to {STAGES[stage_idx][0]} ===", flush=True)
+                    st_new = STAGES[stage_idx][0]
+                    print(f"\n🎉🎉 승급! {STAGES[stage_idx - 1][0]} → {STAGE_ICON[st_new]} {st_new} ({STAGE_DESC[st_new]}) "
+                          f"│ 에피소드 {(it + 1) * args.episodes_per_iter:,} 🎉🎉\n", flush=True)
                     log.write(f"=== promote to {STAGES[stage_idx][0]} ===\n")
 
 

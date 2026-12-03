@@ -10,7 +10,7 @@ with route = remaining distance via the remaining intermediate stops (obs builde
   * off map, cannot arrive        -> min(that, cancellation 5 * shortest travel time + 50 per stop)
   + 50 per intermediate stop already skipped; capped at T like the score.
   * deadlocked (obs builder: can never move again) -> target-not-reached at T, immediately.
-Idle cost (--idle_cost 0.2): a real cost per step for standing still with nothing to wait for (ready but not
+Idle cost (--idle_cost 0.2, growing x1 -> x5 with the length of the wait): a real cost per step for standing still with nothing to wait for (ready but not
 departing, or stopped while not stuck and not dwelling at a stop before its departure time). Without it,
 waiting is free until a train is late, and the policy learned to park trains with a free path ahead.
 
@@ -169,18 +169,22 @@ def run_episode(job):
         return -(own_pen(h) + blame_pen(h)) / 100.0
 
     def idle(h):
-        """Standing still with nothing to wait for: ready to depart (always past earliest departure) or
-        stopped on the map, but not stuck for good and not dwelling at a served stop before its departure time."""
+        """Steps a train has been standing still with nothing to wait for (0 = not idle): ready to depart
+        (always past earliest departure) or stopped on the map, but not stuck for good and not dwelling at a
+        served stop before its departure time."""
         a = agents[h]
         st = a.state
-        if st != TrainState.READY_TO_DEPART and st != TrainState.STOPPED:
-            return False
+        t = env._elapsed_steps
         if h in ob._doomed:
-            return False
+            return 0
+        if st == TrainState.READY_TO_DEPART:
+            return max(1, t - a.earliest_departure)
+        if st != TrainState.STOPPED:
+            return 0
         ed = ob._served_ed[h]
-        if ed is not None and env._elapsed_steps < ed:
-            return False
-        return True
+        if ed is not None and t < ed:
+            return 0
+        return max(1, t - ob._stopped_since.get(h, t))
 
     def phi_end(h):
         # the env pays the agent's own terminal penalty at the end; the blame is not paid by the env,
@@ -230,8 +234,11 @@ def run_episode(job):
                     phis[h] = phi(h)
                 continue
             r = r_env / 100.0
-            if idle_cost > 0.0 and idle(h):
-                r -= idle_cost / 100.0  # real cost: early arrival earns nothing, but idling clogs the network
+            if idle_cost > 0.0:
+                dur = idle(h)
+                if dur:
+                    # real cost, growing with the wait (x1 -> x5 over 400 steps) so that standoffs get broken
+                    r -= idle_cost * min(5.0, 1.0 + dur / 100.0) / 100.0
             if shaping:
                 new_phi = phi_end(h) if all_done else phi(h)
                 r += new_phi - phis[h]
@@ -347,7 +354,7 @@ def main():
     ap.add_argument("--no_shaping", action="store_true")
     ap.add_argument("--stage", type=int, default=None, help="force start stage")
     ap.add_argument("--resume", action="store_true")
-    ap.add_argument("--tag", default="ppo5")
+    ap.add_argument("--tag", default="ppo6")
     ap.add_argument("--min_free_gb", type=float, default=8.0, help="stop cleanly if available RAM drops below this")
     args = ap.parse_args()
 

@@ -41,9 +41,9 @@ HORIZON = 48          # scan length for agents on the map
 HORIZON_READY = 120   # scan length for agents about to depart
 DIST_NORM = float(HORIZON_READY)  # distances are normalised by a fixed constant, independent of the scan length
 SELF_DIM = 30
-BRANCH_DIM = 20
+BRANCH_DIM = 24
 N_BRANCH = 3
-OBS_DIM = SELF_DIM + N_BRANCH * BRANCH_DIM  # 90
+OBS_DIM = SELF_DIM + N_BRANCH * BRANCH_DIM  # 102
 N_WAIT = 2            # WAIT_SHORT, WAIT_LONG
 N_POLICY_ACTIONS = N_WAIT + N_BRANCH  # WAIT_SHORT, WAIT_LONG, LEFT, FORWARD, RIGHT
 DEFAULT_IDX = OBS_DIM + N_POLICY_ACTIONS
@@ -118,6 +118,7 @@ class DecisionObsBuilder(ObservationBuilder):
         self._at_goal_prev = [False] * n
         self._served_ed = [None] * n   # earliest departure of the stop the train is standing at
         self._served_cfg = [None] * n
+        self._stuck = {}
         self._plan = True
 
     def _goal_map(self, h):
@@ -252,6 +253,8 @@ class DecisionObsBuilder(ObservationBuilder):
         gm = self._router.dist_map(legs[leg])
         f = np.zeros(BRANCH_DIM, dtype=np.float32)
         goal_k = -1
+        first_switch = -1
+        onc_h = -1
         first_doomed = -1
         n_doomed = 0
         first_onc = first_same = first_any = spawn_first = -1
@@ -289,6 +292,7 @@ class DecisionObsBuilder(ObservationBuilder):
                     n_onc += 1
                     if first_onc < 0:
                         first_onc = k
+                        onc_h = o
                         onc_stopped = float(oa.state != TrainState.MOVING)
                     if seg_len < 0:
                         seg_onc += 1
@@ -311,6 +315,8 @@ class DecisionObsBuilder(ObservationBuilder):
                 nd = exits[0]
             else:
                 n_switch += 1
+                if first_switch < 0:
+                    first_switch = k
                 best, nd = np.inf, exits[0]
                 for e in exits:
                     r = get_new_position(p, e)
@@ -341,6 +347,17 @@ class DecisionObsBuilder(ObservationBuilder):
         f[17] = prox(goal_k)  # next stop lies on this branch, this close
         f[18] = prox(first_doomed)  # path runs into a deadlock (trains that will never move again)
         f[19] = min(1.0, n_doomed / 5.0)
+        # ---- standoff with the first oncoming train: who should give way?
+        if onc_h >= 0:
+            oa = agents[onc_h]
+            o_route, _, _ = self.route_info(onc_h)
+            o_la = oa.latest_arrival if oa.latest_arrival is not None else self._T
+            o_slack = o_la - self._t - o_route
+            f[20] = np.clip((self._my_slack - o_slack) / 100.0, -3.0, 3.0)  # > 0: I have more time, I should yield
+            f[21] = 1.0 if h < onc_h else -1.0  # fixed tie-break between two otherwise symmetric trains
+            if oa.state == TrainState.STOPPED:
+                f[23] = np.log1p(self._t - self._stopped_since.get(onc_h, self._t)) / np.log1p(self._T)  # it waits too
+        f[22] = prox(first_switch)  # nearest place where I could take another branch
         return f
 
     def _ahead_blocking(self, h, nxt, heading):
@@ -371,14 +388,41 @@ class DecisionObsBuilder(ObservationBuilder):
                 blockers.append(o)
             if blockers:
                 cand[h] = blockers
+        # distant deadlocks: trains facing each other on a stretch of track without any switch (in either
+        # direction) between them can never pass each other, however far apart they are; trains behind them on
+        # such a stretch are stuck too. These are fixed seeds of the fixpoint below.
+        seeds = {}
+        walks = {}
+        for h in occ.values():
+            w = self._pure_walk(h)
+            if w is not None:
+                walks[h] = w
+                o, kind = w
+                if kind == "opposing":
+                    seeds[h] = [o]
+                    seeds[o] = [h]
+        changed = True
+        while changed:
+            changed = False
+            for h, (o, kind) in walks.items():
+                if kind == "same" and h not in seeds and o in seeds:
+                    seeds[h] = [o]
+                    changed = True
+        # deadlocks are permanent (no reversing; a later breakdown of a stuck train frees nothing):
+        # once stuck, a train stays stuck for the rest of the episode
+        for h, bl in self._stuck.items():
+            seeds.setdefault(h, bl)
+        for h, bl in seeds.items():
+            cand[h] = bl
         changed = True
         while changed:  # greatest fixpoint: keep trains blocked only by trains that are themselves stuck
             changed = False
             for h in list(cand):
-                if any(b not in cand for b in cand[h]):
+                if h not in seeds and any(b not in cand for b in cand[h]):
                     del cand[h]
                     changed = True
         self._doomed = cand
+        self._stuck.update(cand)
         self._root, self._cycles, self._followers = {}, {}, {}
         cyc_of = {}
         for h in cand:
@@ -404,6 +448,43 @@ class DecisionObsBuilder(ObservationBuilder):
                     self._followers[cid].append(y)
                 else:
                     self._root[y] = cyc_of[y]
+
+    def _pure_walk(self, h, max_k=60):
+        """Walk ahead of train h while there is no way to pass (no choice for us, none for a train coming the
+        other way, no dead-end turnaround). Returns (first train met, "opposing"|"same") or None."""
+        p, d = self._cur[h], self._dirs[h]
+        if p is None:
+            return None
+        cells = []
+        for _ in range(max_k):
+            ex = self._exits(p, d)
+            if len(ex) != 1 or ex[0] == (d + 2) % 4:
+                return None
+            nd = ex[0]
+            # a train coming the other way through p (entering heading (nd+2)%4) must not be able to divert
+            if len(self._exits(p, (nd + 2) % 4)) != 1:
+                return None
+            q = get_new_position(p, nd)
+            cells.append(p)
+            o = self._occ_at(q, nd)
+            if o is not None and o != h:
+                od = self._dirs[o]
+                oex = self._exits(q, od)
+                if len(oex) == 1 and get_new_position(q, oex[0]) == p:
+                    # a train whose final target lies in between could still arrive and leave the track
+                    span = set(cells)
+                    span.add(q)
+                    for x in (h, o):
+                        if any(tp in span for tp, _ in self._legs[x][-1]):
+                            return None
+                    return o, "opposing"
+                if od == nd:
+                    if any(tp in cells or tp == q for tp, _ in self._legs[h][-1]):
+                        return None  # it reaches its own target before the train ahead
+                    return o, "same"
+                return None
+            p, d = q, nd
+        return None
 
     def blame_followers(self, h):
         """Doomed followers whose deadlock train h is (one of) the root cause(s) of, and the share of blame."""
@@ -473,6 +554,7 @@ class DecisionObsBuilder(ObservationBuilder):
         if not np.isfinite(d_goal):
             d_goal = 300.0
         la = a.latest_arrival if a.latest_arrival is not None else T
+        self._my_slack = la - t - route
         at_stop = self._at_stop(handle, pos, d)
         ex = self._exits(pos, d)
 

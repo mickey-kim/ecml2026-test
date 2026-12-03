@@ -12,6 +12,22 @@ ECML2026 reward facts (flatland-rl 4.2.6, verified empirically):
 So the learnable decisions are: depart now or wait, which branch at a switch, and whether to hold before a switch.
 Everything else is "keep moving".
 
+## v6: standoffs and distant deadlocks (2026-12-03)
+Diagnosing v5 (it 99) showed only 1 of 6 trains arriving on a 6-train validation env. Two trains stood facing each other about 14 cells apart,
+with 6 switches in between, and both waited for the other forever. It is a symmetric policy failure: same policy, same view, so both choose "wait".
+- **Standoff features** for the first oncoming train on each branch:
+  - slack difference: > 0 means I have more time and should give way
+  - a fixed tie-break (handle order)
+  - how long the oncoming train has itself been waiting
+  - the distance to my nearest switch where I could take another branch
+  BRANCH_DIM is 24 and the observation has 102 features.
+- **Growing idle cost**: 0.2 per step x (1 + wait/100), capped at x5 (= 1.0, like lateness), so standoffs get broken.
+- **Distant deadlocks**: trains facing each other on a stretch with no switch in either direction between them (and no target in between)
+  can never pass, however far apart they are. Trains behind them on such a stretch are stuck too. Deadlocks are sticky: a breakdown of a stuck
+  train frees nothing. Verified on 118, 300 and 532-train episodes: no train judged stuck ever arrived. 20 to 25% of deadlocks are now
+  detected while the trains are still apart, so the penalty and blame come earlier.
+- Speed: 532 trains take 49 s per episode. The tag is `ppo6`. v5 results are in `runs/ppo5/`.
+
 ## v5: idle cost, softer blame, two-stage argmax (2026-12-03)
 Diagnosing v4 (it 74 best) showed no deadlocks but parked trains. On a 118-train env, 25 to 46 trains stood still with a free
 path ahead for hundreds of steps, and 34 trains never departed. Their action probabilities were about wait-short 0.37,
@@ -105,14 +121,14 @@ The v2 obs/model are not compatible with v1 checkpoints. v2 trains under tag `pp
 # 1. env pools (s2/s3 take a while; training can start once s0/s1 exist)
 python -m reinforcement_learning.ppo.make_pool --workers 14
 
-# 2. train on flatland 4.3 (log: train_ppo5.log, ckpts: checkpoint_ppo5*.pt; VAL lines = argmax validation)
+# 2. train on flatland 4.3 (log: train_ppo6.log, ckpts: checkpoint_ppo6*.pt; VAL lines = argmax validation)
 #    14 workers use ~13 GB RAM; --min_free_gb stops cleanly if memory runs low
 PYTHONPATH=. .venv43/bin/python -m reinforcement_learning.ppo.train_ppo --workers 14 --episodes_per_iter 20 --iters 3000 \
-  2>&1 | tee -a reinforcement_learning/ppo/train_ppo5.out
+  2>&1 | tee -a reinforcement_learning/ppo/train_ppo6.out
 #    resume: add --resume
 
 # 3. local evaluation on test-like envs (36-532 agents)
-PYTHONPATH=. PPO_THREADS=1 PPO_CHECKPOINT=reinforcement_learning/ppo/checkpoint_ppo5_best.pt \
+PYTHONPATH=. PPO_THREADS=1 PPO_CHECKPOINT=reinforcement_learning/ppo/checkpoint_ppo6_best.pt \
 .venv43/bin/python -m tools.evaluate --policy reinforcement_learning.ppo.model.PPOPolicy \
   --obs reinforcement_learning.ppo.obs.DecisionObsBuilder --envs "reinforcement_learning/testlike/*.pkl" --workers 10
 

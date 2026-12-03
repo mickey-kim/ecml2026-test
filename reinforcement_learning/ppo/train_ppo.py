@@ -2,12 +2,13 @@
 
 Reward = true ECML2026 per-agent env reward / 100 + potential shaping F = Phi(s') - Phi(s).
 
-Phi(s) = -(terminal penalty the agent would get if it now went straight to its target) / 100:
+Phi(s) = -(terminal penalty the agent would get if it now drove on via its remaining stops) / 100,
+with route = remaining distance via the remaining intermediate stops (obs builder route_info):
   * done                          -> 0 (its penalty has already been paid by the env)
-  * can still arrive before T     -> late-arrival penalty  max(0, t + dist - latest_arrival)
-  * on map, cannot arrive         -> target-not-reached    max(100, t + dist - latest_arrival)
-  * off map, cannot arrive        -> min(cancellation 5 * shortest travel time, target-not-reached)
-  capped at T like the score. At the last step Phi is set to 0 because the env pays the real penalty then.
+  * can still arrive before T     -> late-arrival penalty  max(0, t + route - latest_arrival)
+  * on map, cannot arrive         -> target-not-reached    max(100, t + route - latest_arrival) + 50 per remaining stop
+  * off map, cannot arrive        -> min(that, cancellation 5 * shortest travel time + 50 per stop)
+  + 50 per intermediate stop already skipped; capped at T like the score. At the last step Phi is set to 0 because the env pays the real penalty then.
 The shaping is *not* multiplied by gamma: with gamma < 1, gamma*Phi' - Phi contains -(1-gamma)*Phi > 0
 for late agents, which paid them for waiting (the bug of the first run). Phi' - Phi telescopes to a constant
 per agent, and the residual discount bias only penalises time spent in bad (negative-Phi) states.
@@ -100,7 +101,8 @@ def run_episode(job):
     from flatland.envs.persistence import RailEnvPersister
     from flatland.envs.rewards import ECML2026Rewards
     from flatland.envs.step_utils.states import TrainState
-    from reinforcement_learning.ppo.obs import DecisionObsBuilder, OBS_DIM, N_POLICY_ACTIONS, DEFAULT_IDX
+    from reinforcement_learning.ppo.obs import (DecisionObsBuilder, OBS_DIM, N_POLICY_ACTIONS, DEFAULT_IDX,
+                                                agent_initial, STOP_PENALTY)
     from reinforcement_learning.ppo.model import to_env_actions, wait_env_action, HoldTracker
 
     env_path, state_dict, seed, gamma, lam, shaping, deterministic = job
@@ -121,25 +123,28 @@ def run_episode(job):
         v = dm[h, p[0], p[1], d]
         return v if np.isfinite(v) else 300.0
 
-    cancel = np.array([5.0 * _dist(h, a.initial_position, a.initial_direction) for h, a in enumerate(agents)])
+    ob = env.obs_builder
+    inits = [agent_initial(a) for a in agents]
+    cancel = np.array([5.0 * _dist(h, *inits[h]) for h in range(n)])
+    n_stops = np.array([len(a.waypoints) - 2 for a in agents])
 
     def phi(h):
+        """-(terminal penalty if the train now drove straight on via its remaining stops) / 100."""
         a = agents[h]
         if a.state == TrainState.DONE:
             return 0.0
         t = env._elapsed_steps
-        on_map = a.position is not None
-        if on_map:
-            dist = _dist(h, a.position, a.direction)
+        route, n_rem, n_skip = ob.route_info(h)
+        on_map = a.state.is_on_map_state()
+        late = t + route - a.latest_arrival
+        pen = STOP_PENALTY * n_skip
+        if t + route <= T:
+            pen += max(0.0, late)
         else:
-            dist = _dist(h, a.initial_position, a.initial_direction) + 1.0
-        late = t + dist - a.latest_arrival
-        if t + dist <= T:
-            pen = max(0.0, late)
-        else:
-            pen = max(100.0, late)
+            # cannot arrive: target-not-reached (or cancellation if still off map); remaining stops are lost too
+            pen += max(100.0, late) + STOP_PENALTY * n_rem
             if not on_map:
-                pen = min(pen, cancel[h])
+                pen = min(pen, cancel[h] + STOP_PENALTY * n_stops[h])
         return -min(pen, T) / 100.0
 
     # per-agent chains of transitions
@@ -261,7 +266,7 @@ def main():
     ap.add_argument("--no_shaping", action="store_true")
     ap.add_argument("--stage", type=int, default=None, help="force start stage")
     ap.add_argument("--resume", action="store_true")
-    ap.add_argument("--tag", default="ppo2")
+    ap.add_argument("--tag", default="ppo3")
     ap.add_argument("--min_free_gb", type=float, default=8.0, help="stop cleanly if available RAM drops below this")
     args = ap.parse_args()
 

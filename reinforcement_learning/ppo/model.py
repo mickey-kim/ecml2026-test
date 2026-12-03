@@ -29,9 +29,14 @@ class ActorCritic(nn.Module):
         self.value_head = nn.Sequential(nn.Linear(2 * hidden, hidden), nn.ReLU(), nn.Linear(hidden, 1))
         self.register_buffer("branch_id", torch.eye(3))
         # learnable priors (initial values only; trained by PPO like any other weight)
-        self.dist_coef = nn.Parameter(torch.tensor(10.0))       # prefer branch towards target
-        self.wait_bias_moving = nn.Parameter(torch.tensor(-4.0))  # stopping a moving train costs -250
+        self.dist_coef = nn.Parameter(torch.tensor(10.0))          # prefer branch towards the next stop / target
+        # flatland 4.3: a voluntary stop is free, only being blocked costs -250
+        self.wait_bias_moving = nn.Parameter(torch.tensor(-2.0))   # stopping still costs time
         self.wait_bias_stopped = nn.Parameter(torch.tensor(-1.0))
+        self.wait_bias_ready = nn.Parameter(torch.tensor(-1.5))    # READY only after earliest departure: usually go
+        self.wait_bias_at_stop = nn.Parameter(torch.tensor(4.0))   # stop at the next stop (skipping = -50)
+        self.wait_bias_dwell = nn.Parameter(torch.tensor(2.0))     # x (earliest departure - t)/50: wait there
+        self.wait_bias_blocked = nn.Parameter(torch.tensor(2.0))   # train ahead stopped/oncoming: stop before being blocked
 
     def forward(self, obs: torch.Tensor, mask: torch.Tensor):
         B = obs.shape[0]
@@ -47,8 +52,10 @@ class ActorCritic(nn.Module):
         branch_logits = self.branch_head(torch.cat([s.unsqueeze(1).expand_as(b), b], -1)).squeeze(-1)
         branch_logits = branch_logits - self.dist_coef * br[:, :, 1] + 5.0 * (br[:, :, 2] - 1.0)
         raw = obs[:, :SELF_DIM]
-        wait_logits = (self.wait_head(torch.cat([s, bm], -1))
-                       + (self.wait_bias_moving * raw[:, 2] + self.wait_bias_stopped * raw[:, 3]).unsqueeze(-1))
+        prior = (self.wait_bias_ready * raw[:, 1] + self.wait_bias_moving * raw[:, 2] + self.wait_bias_stopped * raw[:, 3]
+                 + self.wait_bias_at_stop * raw[:, 18] + self.wait_bias_dwell * raw[:, 19].clamp(min=0.0)
+                 + self.wait_bias_blocked * raw[:, 23])
+        wait_logits = self.wait_head(torch.cat([s, bm], -1)) + prior.unsqueeze(-1)
         logits = torch.cat([wait_logits, branch_logits], -1)
         logits = logits.masked_fill(mask < 0.5, -1e9)
         value = self.value_head(ctx).squeeze(-1)

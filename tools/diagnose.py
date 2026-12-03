@@ -13,15 +13,20 @@ warnings.filterwarnings("ignore")
 def run(path):
     os.environ.setdefault("PPO_THREADS", "1")
     from flatland.envs.persistence import RailEnvPersister
-    from flatland.envs.rewards import BaseDefaultRewards
     from flatland.envs.step_utils.states import TrainState
-    from reinforcement_learning.ppo.obs import DecisionObsBuilder, OBS_DIM, N_POLICY_ACTIONS
+    from reinforcement_learning.ppo.obs import DecisionObsBuilder
     from reinforcement_learning.ppo.model import PPOPolicy
-    rew = BaseDefaultRewards(cancellation_factor=5.0, cancellation_time_buffer=0.0, target_not_reached_minimum_penalty=100.0,
-                             intermediate_not_served_penalty=50.0, intermediate_late_arrival_penalty_factor=0.5,
-                             intermediate_early_departure_penalty_factor=0.5, collision_factor=250.0)
+    try:  # flatland >= 4.3: per-penalty breakdown of the ECML2026 rewards
+        from flatland.envs.rewards import BaseECML2026Rewards
+        rew = BaseECML2026Rewards()
+    except ImportError:
+        from flatland.envs.rewards import BaseDefaultRewards
+        rew = BaseDefaultRewards(cancellation_factor=5.0, cancellation_time_buffer=0.0, target_not_reached_minimum_penalty=100.0,
+                                 intermediate_not_served_penalty=50.0, intermediate_late_arrival_penalty_factor=0.5,
+                                 intermediate_early_departure_penalty_factor=0.5, collision_factor=250.0)
     pol = PPOPolicy()
-    env, _ = RailEnvPersister.load_new(path, obs_builder=DecisionObsBuilder(), rewards=rew)
+    ob = DecisionObsBuilder()
+    env, _ = RailEnvPersister.load_new(path, obs_builder=ob, rewards=rew)
     obs = env._get_observations()
     n, T = env.get_num_agents(), env._max_episode_steps
     tot = [Counter() for _ in range(n)]
@@ -53,8 +58,13 @@ def run(path):
     score = np.sum(np.maximum(per, -T)) / (T * n) + 1
     states = Counter(a.state.name for a in env.agents)
     late_dep = [first_move[h] - a.earliest_departure for h, a in enumerate(env.agents) if first_move[h] is not None]
+    n_stops = sum(len(a.waypoints) - 2 for a in env.agents)
+    skipped = sum(ob._skipped)
+    served = sum(ob._leg[h] - ob._skipped[h] for h in range(n) if env.agents[h].state != TrainState.DONE) + \
+        sum(len(a.waypoints) - 2 - ob._skipped[h] for h, a in enumerate(env.agents) if a.state == TrainState.DONE)
     return dict(env=os.path.basename(path), n=n, T=T, score=score, agg={k: v / n for k, v in agg.items() if v},
-                states=dict(states), dec=dict(dec), stops=dict(stops),
+                stops=dict(total=n_stops, served=served, skipped=skipped),
+                states=dict(states), dec=dict(dec), forced_stops=dict(stops),
                 capped=float(np.mean(per <= -T)), dep_delay=float(np.median(late_dep)) if late_dep else -1)
 
 
@@ -68,6 +78,6 @@ if __name__ == "__main__":
     for r in res:
         print(f"\n{r['env']} n={r['n']} T={r['T']} score={r['score']:.3f} capped_at_-T={r['capped']:.2f} median_departure_delay={r['dep_delay']}")
         print("  penalty per agent:", {k: round(v, 1) for k, v in sorted(r['agg'].items(), key=lambda x: x[1])})
-        print("  final states:", r['states'], " stops:", r['stops'])
+        print("  final states:", r['states'], " moving->stopped:", r['forced_stops'], " intermediate stops:", r['stops'])
         print("  decisions:", r['dec'])
     print(f"\nMEAN score {np.mean([r['score'] for r in res]):.3f}")

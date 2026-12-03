@@ -1,17 +1,21 @@
-"""Decision-point observation builder for ECML2026 Flatland (RL track).
+"""Decision-point observation builder for ECML2026 Flatland (RL track), flatland-rl 4.3.
 
-Design (driven by the ECML2026 reward):
-  * MOVING -> STOPPED costs -250 (voluntary stop or being blocked), so the only cheap place to
-    wait is off-map before departure, or while already STOPPED.
-  * Serving an intermediate stop requires a STOPPED state there (-250) while skipping costs -50,
-    so the agent navigates straight to its final target (env distance map).
-  * Agents only need a decision when off-map ready to depart, already stopped, on a switch with
-    several exits, or one cell before such a switch. Everywhere else the observation says
-    "no decision" and the policy just keeps moving. This keeps cost ~O(#deciding agents * horizon)
-    instead of O(N^2) and makes 500+ agents feasible on 4 CPUs.
+Design (driven by the ECML2026 reward as implemented in flatland-rl 4.3, verified empirically):
+  * A *voluntary* STOP (STOP_MOVING while movement is allowed) is free. Only env-forced stops
+    (blocked by another train / invalid action) cost -250. So stopping before a conflict is cheap,
+    being blocked is expensive.
+  * Serving an intermediate stop needs a STOPPED state at one of its (position, direction) alternatives;
+    with free voluntary stops this costs only time, skipping costs -50. Timetables are built for the
+    route *via* the stops (~2x the direct distance), so trains route to the next unserved stop, then on.
+  * Agents only need a decision when off-map ready to depart, stopped, on/one cell before a switch,
+    at their next stop, or when the cell ahead is occupied. Everywhere else the observation says
+    "no decision" and the policy keeps moving. Cost ~O(#deciding agents * horizon), 500+ agents OK on 4 CPUs.
 
-Ready-to-depart agents scan further ahead (HORIZON_READY) because a departure commits the train to a
-whole route; with macro WAIT actions (see model.HoldTracker) they decide only every few steps, so this stays cheap.
+Per-agent stop progress (next stop index, served/skipped) is tracked here from the observed states,
+and route distances come from reinforcement_learning.ppo.routing.RailRouter (BFS maps cached per stop).
+
+Ready-to-depart agents scan further ahead (HORIZON_READY); with macro WAIT actions (model.HoldTracker) they
+decide only every few steps.
 
 Output per agent (float32, length OBS_TOTAL):
   [0:OBS_DIM]                         features (self + 3 branches)
@@ -25,13 +29,15 @@ from flatland.core.env_observation_builder import ObservationBuilder
 from flatland.core.grid.grid4_utils import get_new_position
 from flatland.envs.step_utils.states import TrainState
 
+from reinforcement_learning.ppo.routing import RailRouter, waypoint_configs
+
 HORIZON = 48          # scan length for agents on the map
 HORIZON_READY = 120   # scan length for agents about to depart
 DIST_NORM = float(HORIZON_READY)  # distances are normalised by a fixed constant, independent of the scan length
-SELF_DIM = 18
-BRANCH_DIM = 16
+SELF_DIM = 26
+BRANCH_DIM = 18
 N_BRANCH = 3
-OBS_DIM = SELF_DIM + N_BRANCH * BRANCH_DIM  # 66
+OBS_DIM = SELF_DIM + N_BRANCH * BRANCH_DIM  # 80
 N_WAIT = 2            # WAIT_SHORT, WAIT_LONG
 N_POLICY_ACTIONS = N_WAIT + N_BRANCH  # WAIT_SHORT, WAIT_LONG, LEFT, FORWARD, RIGHT
 DEFAULT_IDX = OBS_DIM + N_POLICY_ACTIONS
@@ -39,6 +45,21 @@ TIME_IDX = DEFAULT_IDX + 1
 OBS_TOTAL = TIME_IDX + 1
 
 ON_MAP = (TrainState.MOVING, TrainState.STOPPED, TrainState.MALFUNCTION)
+STOP_PENALTY = 50.0  # intermediate stop not served
+
+
+# flatland 4.3 replaced agent.position/direction and initial_position/direction by (position, direction)
+# "configurations"; these helpers work with both 4.2 and 4.3.
+def agent_initial(a):
+    c = getattr(a, "initial_configuration", None)
+    return (c[0], c[1]) if c is not None else (a.initial_position, a.initial_direction)
+
+
+def agent_current(a):
+    if hasattr(a, "current_configuration"):
+        c = a.current_configuration
+        return (c[0], c[1]) if c is not None else (None, None)
+    return a.position, a.direction
 
 
 class DecisionObsBuilder(ObservationBuilder):
@@ -48,11 +69,102 @@ class DecisionObsBuilder(ObservationBuilder):
         self.horizon_ready = horizon_ready
         self._trans = {}
         self._stopped_since = {}
+        self._router = None
+        self._plan = None
+        self._last_t = -1
 
     # ------------------------------------------------------------------ setup
-    def reset(self):
+    def reset(self, env=None):
+        # flatland >= 4.3 passes the env here (set_env was removed); 4.2 calls set_env() then reset()
+        if env is not None:
+            self.env = env
         self._trans = {}
         self._stopped_since = {}
+        self._router = None  # rebuilt lazily: the rail may have been regenerated
+        self._plan = None
+        self._last_t = -1
+
+    def _init_plan(self):
+        """Per agent: stop legs (alternatives), their time windows, leg lengths, progress counters."""
+        env = self.env
+        if self._router is None:
+            self._router = RailRouter(env.rail, env.height, env.width)
+        R = self._router
+        n = len(env.agents)
+        self._legs, self._eds, self._las, self._tail = [], [], [], []
+        for a in env.agents:
+            legs = [waypoint_configs(w) for w in a.waypoints[1:]]
+            eds = list(a.waypoints_earliest_departure[1:])
+            las = list(a.waypoints_latest_arrival[1:])
+            # tail[i] = route length from stop i to the target via the later stops
+            tail = [0.0] * len(legs)
+            for i in range(len(legs) - 2, -1, -1):
+                m = R.dist_map(legs[i + 1])
+                v = min(m[p[0], p[1], d] if d is not None else m[p[0], p[1]].min() for p, d in legs[i])
+                tail[i] = (v if np.isfinite(v) else 300.0) + tail[i + 1]
+            self._legs.append(legs)
+            self._eds.append(eds)
+            self._las.append(las)
+            self._tail.append(tail)
+        self._leg = [0] * n            # index of the current goal in legs (last = target)
+        self._skipped = [0] * n
+        self._at_goal_prev = [False] * n
+        self._served_ed = [None] * n   # earliest departure of the stop the train is standing at
+        self._served_cfg = [None] * n
+        self._plan = True
+
+    def _goal_map(self, h):
+        return self._router.dist_map(self._legs[h][self._leg[h]])
+
+    def _in_goal(self, h, pos, d):
+        for p, gd in self._legs[h][self._leg[h]]:
+            if p == pos and (gd is None or gd == d):
+                return True
+        return False
+
+    def _update_progress(self, a, pos, d):
+        """Advance the stop pointer: served = STOPPED at the stop, skipped = left it without stopping
+        or it became unreachable."""
+        h = a.handle
+        last = len(self._legs[h]) - 1
+        if self._served_cfg[h] is not None and (pos, d) != self._served_cfg[h]:
+            self._served_cfg[h] = None
+            self._served_ed[h] = None
+        while self._leg[h] < last:
+            k = self._leg[h]
+            at = pos is not None and self._in_goal(h, pos, d)
+            if at and a.state == TrainState.STOPPED:
+                self._served_ed[h] = self._eds[h][k]
+                self._served_cfg[h] = (pos, d)
+                self._leg[h] += 1
+                self._at_goal_prev[h] = False
+                continue
+            if self._at_goal_prev[h] and not at:
+                self._skipped[h] += 1
+                self._leg[h] += 1
+                self._at_goal_prev[h] = False
+                continue
+            self._at_goal_prev[h] = at
+            if pos is not None and not at and not np.isfinite(self._goal_map(h)[pos[0], pos[1], d]):
+                self._skipped[h] += 1
+                self._leg[h] += 1
+                continue
+            break
+
+    def route_info(self, h):
+        """(remaining route length via the remaining stops, #remaining intermediate stops, #skipped).
+        Used by the observation and by the training potential."""
+        a = self.env.agents[h]
+        if a.state == TrainState.DONE:
+            return 0.0, 0, self._skipped[h]
+        pos, d = self._cur[h], self._dirs[h]
+        off = pos is None or a.state not in ON_MAP
+        if off:
+            pos, d = self._init[h]
+        v = self._goal_map(h)[pos[0], pos[1], d]
+        k = self._leg[h]
+        route = (v if np.isfinite(v) else 300.0) + self._tail[h][k] + (1.0 if off else 0.0)
+        return route, len(self._legs[h]) - 1 - k, self._skipped[h]
 
     def _exits(self, pos, d):
         key = (pos[0], pos[1], d)
@@ -74,16 +186,26 @@ class DecisionObsBuilder(ObservationBuilder):
         self._t = env._elapsed_steps
         self._T = max(1, env._max_episode_steps)
         self._dm = env.distance_map.get()
+        if self._plan is None or self._t < self._last_t:
+            self._init_plan()
+        self._last_t = self._t
         occ = {}
         ready_at = {}
         n_on = n_done = 0
+        self._cur = cur = [None] * len(env.agents)
+        self._dirs = dirs = [None] * len(env.agents)
+        self._init = init = [agent_initial(a) for a in env.agents]
         for a in env.agents:
             st = a.state
-            if st in ON_MAP and a.position is not None:
-                occ[a.position] = a.handle
+            pos, d = agent_current(a)
+            cur[a.handle] = pos
+            dirs[a.handle] = d
+            if st in ON_MAP and pos is not None:
+                occ[pos] = a.handle
                 n_on += 1
+                self._update_progress(a, pos, d)
             elif st == TrainState.READY_TO_DEPART or st == TrainState.MALFUNCTION_OFF_MAP:
-                ready_at.setdefault(a.initial_position, []).append(a.handle)
+                ready_at.setdefault(init[a.handle][0], []).append(a.handle)
             elif st == TrainState.DONE:
                 n_done += 1
             # time since the agent last moved (helps breaking waits)
@@ -103,8 +225,11 @@ class DecisionObsBuilder(ObservationBuilder):
         """Follow the track from (pos, d) along the agent's shortest path for H cells.
         `prev` is the cell the train comes from (used to tell opposing trains from crossing ones)."""
         agents = self.env.agents
-        dmh = self._dm[h]
+        leg = self._leg[h]
+        legs = self._legs[h]
+        gm = self._router.dist_map(legs[leg])
         f = np.zeros(BRANCH_DIM, dtype=np.float32)
+        goal_k = -1
         first_onc = first_same = first_any = spawn_first = -1
         n_onc = seg_onc = n_switch = n_spawn = n_cross = 0
         same_stopped = same_malf = onc_stopped = 0.0
@@ -112,12 +237,18 @@ class DecisionObsBuilder(ObservationBuilder):
         k = 0
         p, dd, q = pos, d, prev  # k=0 is the first cell the train would occupy on this branch
         while k < H:
+            if gm[p[0], p[1], dd] == 0 and leg < len(legs) - 1:
+                if goal_k < 0:
+                    goal_k = k
+                leg += 1  # next stop reached on this path, continue towards the following one
+                gm = self._router.dist_map(legs[leg])
             o = self._occ.get(p)
             if o is not None and o != h:
                 oa = agents[o]
+                od = self._dirs[o]
                 if first_any < 0:
                     first_any = k
-                if oa.direction == dd:
+                if od == dd:
                     if first_same < 0:
                         first_same = k
                         if oa.state == TrainState.MALFUNCTION:
@@ -125,7 +256,7 @@ class DecisionObsBuilder(ObservationBuilder):
                             same_stopped = 1.0
                         elif oa.state == TrainState.STOPPED:
                             same_stopped = 1.0
-                elif q is not None and any(get_new_position(p, e) == q for e in self._exits(p, oa.direction)):
+                elif q is not None and any(get_new_position(p, e) == q for e in self._exits(p, od)):
                     # heading into the cell we come from -> opposing train on our track
                     n_onc += 1
                     if first_onc < 0:
@@ -155,7 +286,7 @@ class DecisionObsBuilder(ObservationBuilder):
                 best, nd = np.inf, exits[0]
                 for e in exits:
                     r = get_new_position(p, e)
-                    v = dmh[r[0], r[1], e]
+                    v = gm[r[0], r[1], e]
                     if v < best:
                         best, nd = v, e
             q = p
@@ -179,7 +310,17 @@ class DecisionObsBuilder(ObservationBuilder):
         f[13] = onc_stopped
         f[14] = min(1.0, n_cross / 3.0)
         f[15] = k / DIST_NORM  # how far this scan actually looked
+        f[17] = prox(goal_k)  # next stop lies on this branch, this close
         return f
+
+    def _ahead_blocking(self, h, nxt, heading):
+        o = self._occ.get(nxt)
+        if o is None or o == h:
+            return False
+        return self.env.agents[o].state != TrainState.MOVING or self._dirs[o] != heading
+
+    def _at_stop(self, h, pos, d):
+        return self._leg[h] < len(self._legs[h]) - 1 and pos is not None and self._in_goal(h, pos, d)
 
     def _count_behind(self, h, pos, d, max_k=10):
         agents = self.env.agents
@@ -192,7 +333,7 @@ class DecisionObsBuilder(ObservationBuilder):
             back = ex[0]
             p = get_new_position(p, back)
             o = self._occ.get(p)
-            if o is not None and agents[o].direction == (back + 2) % 4:
+            if o is not None and self._dirs[o] == (back + 2) % 4:
                 cnt += 1
         return cnt
 
@@ -204,21 +345,23 @@ class DecisionObsBuilder(ObservationBuilder):
         default = 0
         decision = False
         if st == TrainState.READY_TO_DEPART:
-            pos, d = a.initial_position, a.initial_direction
+            pos, d = self._init[handle]
             decision = True
         elif st == TrainState.STOPPED:
-            pos, d = a.position, a.direction
+            pos, d = self._cur[handle], self._dirs[handle]
             decision = True
         elif st == TrainState.MOVING:
-            pos, d = a.position, a.direction
+            pos, d = self._cur[handle], self._dirs[handle]
             default = 2
-            if self._is_choice(pos, d):
+            if self._is_choice(pos, d) or self._at_stop(handle, pos, d):
                 decision = True
             else:
                 ex = self._exits(pos, d)
                 if len(ex) == 1:
                     nxt = get_new_position(pos, ex[0])
-                    decision = self._is_choice(nxt, ex[0])
+                    # before a switch, or the cell ahead holds a train that will not clear it this step
+                    # (stopped / broken down / oncoming): a voluntary stop is free, being blocked costs -250.
+                    decision = self._is_choice(nxt, ex[0]) or self._ahead_blocking(handle, nxt, ex[0])
         elif st == TrainState.MALFUNCTION:
             default = 2
         out[DEFAULT_IDX] = default
@@ -228,10 +371,15 @@ class DecisionObsBuilder(ObservationBuilder):
 
         t, T = self._t, self._T
         dmh = self._dm[handle]
-        dist_now = dmh[pos[0], pos[1], d]
-        if not np.isfinite(dist_now):
-            dist_now = 300.0
+        route, n_rem, n_skip = self.route_info(handle)
+        k = self._leg[handle]
+        last = len(self._legs[handle]) - 1
+        d_goal = self._goal_map(handle)[pos[0], pos[1], d]
+        if not np.isfinite(d_goal):
+            d_goal = 300.0
         la = a.latest_arrival if a.latest_arrival is not None else T
+        at_stop = self._at_stop(handle, pos, d)
+        ex = self._exits(pos, d)
 
         s = out[:SELF_DIM]
         s[0] = 1.0
@@ -239,12 +387,11 @@ class DecisionObsBuilder(ObservationBuilder):
         s[2] = st == TrainState.MOVING
         s[3] = st == TrainState.STOPPED
         s[4] = self._is_choice(pos, d)
-        ex = self._exits(pos, d)
         s[5] = len(ex) == 1 and self._is_choice(get_new_position(pos, ex[0]), ex[0])
-        s[6] = min(1.0, dist_now / 300.0)
-        s[7] = np.clip((la - t - dist_now) / 100.0, -3.0, 3.0)
+        s[6] = min(1.0, route / 300.0)
+        s[7] = np.clip((la - t - route) / 100.0, -3.0, 3.0)   # slack at the target via the remaining stops
         s[8] = t / T
-        s[9] = np.clip((T - t - dist_now) / 300.0, -1.0, 1.0)
+        s[9] = np.clip((T - t - route) / 300.0, -1.0, 1.0)
         s[10] = 0.0 if st == TrainState.READY_TO_DEPART else min(1.0, self._count_behind(handle, pos, d) / 3.0)
         s[11] = min(1.0, (len(self._ready_at.get(pos, [])) - 1) / 5.0) if st == TrainState.READY_TO_DEPART else 0.0
         s[12] = self._frac_on
@@ -252,11 +399,30 @@ class DecisionObsBuilder(ObservationBuilder):
         logT = np.log1p(T)
         s[14] = np.log1p(t - self._stopped_since.get(handle, t)) / logT
         s[15] = np.log1p(max(0, t - a.earliest_departure)) / logT
-        s[16] = float(t + dist_now + 1 <= T)  # can still reach the target before the episode ends
-        # what never departing would cost: cancellation = 5 x shortest travel time (normalised like the score)
-        ip, idr = a.initial_position, a.initial_direction
+        s[16] = float(t + route <= T)  # can still reach the target (via the stops) before the episode ends
+        # what never departing would cost: cancellation = 5 x shortest travel time + unserved stops
+        ip, idr = self._init[handle]
         sp = dmh[ip[0], ip[1], idr]
-        s[17] = min(1.0, 5.0 * (sp if np.isfinite(sp) else 300.0) / T)
+        s[17] = min(1.0, (5.0 * (sp if np.isfinite(sp) else 300.0) + STOP_PENALTY * last) / T)
+        # ---- stops
+        s[18] = at_stop  # at the next stop, not yet served: stopping here serves it
+        ed_here = self._eds[handle][k] if at_stop else self._served_ed[handle]
+        s[19] = np.clip((ed_here - t) / 50.0, -1.0, 3.0) if ed_here is not None else 0.0  # wait until departure
+        s[20] = min(1.0, n_rem / 4.0)
+        if k < last:
+            la_k = self._las[handle][k]
+            s[21] = np.clip(((la_k if la_k is not None else la) - t - d_goal) / 100.0, -3.0, 3.0)
+        else:
+            s[21] = s[7]
+        s[24] = min(1.0, n_skip / 4.0)
+        s[25] = min(1.0, d_goal / 200.0)
+        # ---- cell ahead (single exit): occupied, and by a train that is not moving / coming towards us
+        if st != TrainState.READY_TO_DEPART and len(ex) == 1:
+            nxt = get_new_position(pos, ex[0])
+            o = self._occ.get(nxt)
+            if o is not None and o != handle:
+                s[22] = 1.0
+                s[23] = float(self._ahead_blocking(handle, nxt, ex[0]))
 
         mask = out[OBS_DIM:OBS_DIM + N_POLICY_ACTIONS]
         mask[:N_WAIT] = 1.0  # WAIT_SHORT, WAIT_LONG
@@ -271,12 +437,17 @@ class DecisionObsBuilder(ObservationBuilder):
                 for nd in ex:
                     if nd in rel:
                         branches[rel[nd]] = (get_new_position(pos, nd), nd, pos)
-        dists = {}
+        gm = self._goal_map(handle)
+        dists, tdists = {}, {}
         for b, (bp, bd, _) in branches.items():
-            v = dmh[bp[0], bp[1], bd]
+            v = gm[bp[0], bp[1], bd]
             dists[b] = v if np.isfinite(v) else np.inf
+            v = dmh[bp[0], bp[1], bd]
+            tdists[b] = v if np.isfinite(v) else np.inf
         finite = [v for v in dists.values() if np.isfinite(v)]
         dmin = min(finite) if finite else 0.0
+        tfin = [v for v in tdists.values() if np.isfinite(v)]
+        tmin = min(tfin) if tfin else 0.0
         H = self.horizon_ready if st == TrainState.READY_TO_DEPART else self.horizon
         for b, (bp, bd, prev) in branches.items():
             if prev is None:  # off-map: the "previous" cell is the one behind the start cell
@@ -285,6 +456,8 @@ class DecisionObsBuilder(ObservationBuilder):
             v = dists[b]
             f[1] = min(1.0, (v - dmin) / 10.0) if np.isfinite(v) else 1.0
             f[2] = 1.0 if np.isfinite(v) else 0.0
+            tv = tdists[b]
+            f[16] = min(1.0, (tv - tmin) / 10.0) if np.isfinite(tv) else 1.0  # detour w.r.t. the final target
             out[SELF_DIM + b * BRANCH_DIM: SELF_DIM + (b + 1) * BRANCH_DIM] = f
             mask[N_WAIT + b] = 1.0
         return out

@@ -12,6 +12,34 @@ ECML2026 reward facts (flatland-rl 4.2.6, verified empirically):
 So the learnable decisions are: depart now or wait, which branch at a switch, and whether to hold before a switch.
 Everything else is "keep moving".
 
+## v3: flatland-rl 4.3.0 (2026-12-03)
+The post-competition round (flatland-benchmarks #668 / PR #694) is planned on flatland-rl 4.3.0, and 4.3.0 changes the rewards.
+Verified empirically on our envs:
+- A **voluntary** STOP while moving is now free. Only env-forced stops (blocked by a train, invalid action) cost -250.
+- Serving an intermediate stop (STOPPED at one of its (position, direction) alternatives) therefore costs only time,
+  and skipping costs -50. Serving all 3 stops of a test train gave 0 penalty and an on-time arrival.
+  Skipping them gave -150.
+- Timetables are built for the route via the stops. That route is about 2x the direct distance, but slack stays >= 0 for every train.
+- The agent API changed. position/direction became current_configuration, and initial_position became initial_configuration.
+  `ObservationBuilder.reset(env)` replaces `set_env`.
+- The base image `flatland-baselines:v4.3.0-py3.12` is plain python (no conda). See the Dockerfile.
+
+Design changes:
+- `routing.RailRouter`: BFS distance maps to any set of (position, direction) targets, cached per stop (73 maps, 0.3 s per env).
+  It matches flatland's own distance map exactly for final targets.
+- obs v3 (80 features):
+  - Trains route to the next unserved stop, then to the target. The stop pointer advances when the train is STOPPED at the stop (served),
+    when it leaves the stop without stopping, or when the stop becomes unreachable (both count as skipped).
+  - New decision points: arriving at the next stop, and the cell ahead holding a stopped, broken or oncoming train.
+  - New self features: at-stop flag, time until the stop's earliest departure, remaining and skipped stops, stop slack,
+    distance to the next stop, and the cell ahead occupied or blocking. Slack and arrival features use the route via the remaining stops.
+  - New branch features: detour w.r.t. the final target, and whether the next stop lies on the branch.
+- model priors: waiting is cheaper (moving -2 instead of -4). New priors: ready -1.5, at-stop +4, dwell +2 x (ed - t)/50, blocked-ahead +2.
+  All are learnable.
+- potential: route via the remaining stops, plus 50 per skipped stop. If the train can no longer arrive, the potential adds 50 per remaining stop.
+- Training and evaluation now use `.venv43` (python 3.12, flatland-rl 4.3.0, torch 2.9.1 cu128). The tag is `ppo3`.
+  Old envs and pools load fine in 4.3.
+
 ## v2 changes (2026-12-03, after inspecting the first 878-iteration run)
 The first run (`checkpoint_ppo*.pt`, tag `ppo`) learned to never depart. Testlike argmax was 0.401, and over 70% of
 agents were cancelled. Causes and fixes:
@@ -44,19 +72,21 @@ The v2 obs/model are not compatible with v1 checkpoints. v2 trains under tag `pp
 # 1. env pools (s2/s3 take a while; training can start once s0/s1 exist)
 python -m reinforcement_learning.ppo.make_pool --workers 14
 
-# 2. train (log: reinforcement_learning/ppo/train_ppo2.log, ckpts: checkpoint_ppo2*.pt; VAL lines = argmax validation)
+# 2. train on flatland 4.3 (log: train_ppo3.log, ckpts: checkpoint_ppo3*.pt; VAL lines = argmax validation)
 #    14 workers use ~13 GB RAM; --min_free_gb stops cleanly if memory runs low
-nohup python -m reinforcement_learning.ppo.train_ppo --workers 14 --episodes_per_iter 20 --iters 3000 \
-  > reinforcement_learning/ppo/train_ppo2.out 2>&1 &
+PYTHONPATH=. .venv43/bin/python -m reinforcement_learning.ppo.train_ppo --workers 14 --episodes_per_iter 20 --iters 3000 \
+  2>&1 | tee -a reinforcement_learning/ppo/train_ppo3.out
 #    resume: add --resume
 
 # 3. local evaluation on test-like envs (36-532 agents)
-PPO_THREADS=1 PPO_CHECKPOINT=reinforcement_learning/ppo/checkpoint_ppo2_best.pt \
-python -m tools.evaluate --policy reinforcement_learning.ppo.model.PPOPolicy \
+PYTHONPATH=. PPO_THREADS=1 PPO_CHECKPOINT=reinforcement_learning/ppo/checkpoint_ppo3_best.pt \
+.venv43/bin/python -m tools.evaluate --policy reinforcement_learning.ppo.model.PPOPolicy \
   --obs reinforcement_learning.ppo.obs.DecisionObsBuilder --envs "reinforcement_learning/testlike/*.pkl" --workers 10
 
 # 4. penalty breakdown (cancellation / late / collisions / not reached) and wait-vs-go decisions
 PPO_CHECKPOINT=... python -m tools.diagnose --envs "reinforcement_learning/testlike/*.pkl"
+# leaderboard-style score (35 stand-in envs, 7 levels x 5, level gate 25%); envs: python -m tools.make_leaderboard_envs
+PYTHONPATH=. PPO_CHECKPOINT=... .venv43/bin/python -m tools.leaderboard --workers 8
 # comparison baselines: tools.baselines.NeverDepart / AlwaysForward (use with --obs of either builder)
 ```
 

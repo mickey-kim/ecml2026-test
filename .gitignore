@@ -186,3 +186,4 @@ reinforcement_learning/ppo/*.log
 reinforcement_learning/ppo/*.out
 reinforcement_learning/testlike/
 reinforcement_learning/ppo/*.out~
+reinforcement_learning/leaderboard/

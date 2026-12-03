@@ -11,6 +11,12 @@ Design (driven by the ECML2026 reward as implemented in flatland-rl 4.3, verifie
     at their next stop, or when the cell ahead is occupied. Everywhere else the observation says
     "no decision" and the policy keeps moving. Cost ~O(#deciding agents * horizon), 500+ agents OK on 4 CPUs.
 
+Deadlocks: trains cannot reverse, so a set of trains whose every exit is blocked by trains of the same set
+can never move again (head-on pairs on single track and everything queued behind them). The builder finds
+this set each step (greatest fixpoint, broken-down trains excluded as they recover) and the "root" cycle
+each stuck train waits on. Stuck trains get no decisions; the training potential charges their loss
+immediately and blames part of the trapped followers' loss on the trains forming the root cycle.
+
 Per-agent stop progress (next stop index, served/skipped) is tracked here from the observed states,
 and route distances come from reinforcement_learning.ppo.routing.RailRouter (BFS maps cached per stop).
 
@@ -34,10 +40,10 @@ from reinforcement_learning.ppo.routing import RailRouter, waypoint_configs
 HORIZON = 48          # scan length for agents on the map
 HORIZON_READY = 120   # scan length for agents about to depart
 DIST_NORM = float(HORIZON_READY)  # distances are normalised by a fixed constant, independent of the scan length
-SELF_DIM = 26
-BRANCH_DIM = 18
+SELF_DIM = 30
+BRANCH_DIM = 20
 N_BRANCH = 3
-OBS_DIM = SELF_DIM + N_BRANCH * BRANCH_DIM  # 80
+OBS_DIM = SELF_DIM + N_BRANCH * BRANCH_DIM  # 90
 N_WAIT = 2            # WAIT_SHORT, WAIT_LONG
 N_POLICY_ACTIONS = N_WAIT + N_BRANCH  # WAIT_SHORT, WAIT_LONG, LEFT, FORWARD, RIGHT
 DEFAULT_IDX = OBS_DIM + N_POLICY_ACTIONS
@@ -72,6 +78,7 @@ class DecisionObsBuilder(ObservationBuilder):
         self._router = None
         self._plan = None
         self._last_t = -1
+        self._level_free = set()
 
     # ------------------------------------------------------------------ setup
     def reset(self, env=None):
@@ -166,6 +173,14 @@ class DecisionObsBuilder(ObservationBuilder):
         route = (v if np.isfinite(v) else 300.0) + self._tail[h][k] + (1.0 if off else 0.0)
         return route, len(self._legs[h]) - 1 - k, self._skipped[h]
 
+    def _res(self, pos, d):
+        """flatland resource of a train at (pos, d): trains crossing at right angles on a level-free
+        crossing (bridge) do not conflict."""
+        return (pos, d % 2) if pos in self._level_free else pos
+
+    def _occ_at(self, pos, d):
+        return self._occ.get(self._res(pos, d))
+
     def _exits(self, pos, d):
         key = (pos[0], pos[1], d)
         v = self._trans.get(key)
@@ -188,6 +203,8 @@ class DecisionObsBuilder(ObservationBuilder):
         self._dm = env.distance_map.get()
         if self._plan is None or self._t < self._last_t:
             self._init_plan()
+            rm = getattr(env, "resource_map", None)
+            self._level_free = set(getattr(rm, "level_free_positions", ()) or ())
         self._last_t = self._t
         occ = {}
         ready_at = {}
@@ -201,7 +218,7 @@ class DecisionObsBuilder(ObservationBuilder):
             cur[a.handle] = pos
             dirs[a.handle] = d
             if st in ON_MAP and pos is not None:
-                occ[pos] = a.handle
+                occ[self._res(pos, d)] = a.handle
                 n_on += 1
                 self._update_progress(a, pos, d)
             elif st == TrainState.READY_TO_DEPART or st == TrainState.MALFUNCTION_OFF_MAP:
@@ -213,11 +230,16 @@ class DecisionObsBuilder(ObservationBuilder):
                 self._stopped_since[a.handle] = self._t
             else:
                 self._stopped_since.setdefault(a.handle, self._t)
-        self._occ = occ
+        self._occ = occ  # keyed by flatland resource: the cell, or (cell, axis) on level-free crossings
         self._ready_at = ready_at
         n = max(1, len(env.agents))
         self._frac_on = n_on / n
         self._frac_done = n_done / n
+        self._detect_deadlocks()
+        n_stopped = sum(1 for h in occ.values() if env.agents[h].state == TrainState.STOPPED)
+        self._frac_doomed = len(self._doomed) / n
+        self._frac_stopped = n_stopped / max(1, n_on)
+        self._frac_ready = sum(len(v) for v in ready_at.values()) / n
         return {h: self.get(h) for h in handles}
 
     # ------------------------------------------------------------ branch scan
@@ -230,6 +252,8 @@ class DecisionObsBuilder(ObservationBuilder):
         gm = self._router.dist_map(legs[leg])
         f = np.zeros(BRANCH_DIM, dtype=np.float32)
         goal_k = -1
+        first_doomed = -1
+        n_doomed = 0
         first_onc = first_same = first_any = spawn_first = -1
         n_onc = seg_onc = n_switch = n_spawn = n_cross = 0
         same_stopped = same_malf = onc_stopped = 0.0
@@ -242,12 +266,16 @@ class DecisionObsBuilder(ObservationBuilder):
                     goal_k = k
                 leg += 1  # next stop reached on this path, continue towards the following one
                 gm = self._router.dist_map(legs[leg])
-            o = self._occ.get(p)
+            o = self._occ_at(p, dd)
             if o is not None and o != h:
                 oa = agents[o]
                 od = self._dirs[o]
                 if first_any < 0:
                     first_any = k
+                if o in self._doomed:
+                    n_doomed += 1
+                    if first_doomed < 0:
+                        first_doomed = k
                 if od == dd:
                     if first_same < 0:
                         first_same = k
@@ -311,13 +339,78 @@ class DecisionObsBuilder(ObservationBuilder):
         f[14] = min(1.0, n_cross / 3.0)
         f[15] = k / DIST_NORM  # how far this scan actually looked
         f[17] = prox(goal_k)  # next stop lies on this branch, this close
+        f[18] = prox(first_doomed)  # path runs into a deadlock (trains that will never move again)
+        f[19] = min(1.0, n_doomed / 5.0)
         return f
 
     def _ahead_blocking(self, h, nxt, heading):
-        o = self._occ.get(nxt)
+        o = self._occ_at(nxt, heading)
         if o is None or o == h:
             return False
         return self.env.agents[o].state != TrainState.MOVING or self._dirs[o] != heading
+
+    def _detect_deadlocks(self):
+        """_doomed: trains that can never move again. _root[h]: id of the cycle a doomed train waits on,
+        _cycles[id]: its members, _followers[id]: doomed trains that are not cycle members."""
+        agents = self.env.agents
+        occ = self._occ
+        cand = {}
+        for h in occ.values():
+            pos = self._cur[h]
+            if agents[h].state == TrainState.MALFUNCTION:
+                continue  # temporary: whatever waits on it is not stuck for good
+            ex = self._exits(pos, self._dirs[h])
+            if not ex:
+                continue
+            blockers = []
+            for e in ex:
+                o = self._occ_at(get_new_position(pos, e), e)
+                if o is None or o == h:
+                    blockers = None
+                    break
+                blockers.append(o)
+            if blockers:
+                cand[h] = blockers
+        changed = True
+        while changed:  # greatest fixpoint: keep trains blocked only by trains that are themselves stuck
+            changed = False
+            for h in list(cand):
+                if any(b not in cand for b in cand[h]):
+                    del cand[h]
+                    changed = True
+        self._doomed = cand
+        self._root, self._cycles, self._followers = {}, {}, {}
+        cyc_of = {}
+        for h in cand:
+            if h in self._root:
+                continue
+            path, seen, x = [], {}, h
+            while x not in seen and x not in self._root:
+                seen[x] = len(path)
+                path.append(x)
+                x = cand[x][0]
+            if x in self._root:
+                cid = self._root[x]  # reached an already resolved train
+            else:
+                cid = len(self._cycles)
+                members = path[seen[x]:]
+                self._cycles[cid] = members
+                self._followers[cid] = []
+                for m in members:
+                    cyc_of[m] = cid
+            for y in path:
+                if y not in cyc_of:
+                    self._root[y] = cid
+                    self._followers[cid].append(y)
+                else:
+                    self._root[y] = cyc_of[y]
+
+    def blame_followers(self, h):
+        """Doomed followers whose deadlock train h is (one of) the root cause(s) of, and the share of blame."""
+        cid = self._root.get(h)
+        if cid is None or h not in self._cycles[cid]:
+            return [], 0.0
+        return self._followers[cid], 1.0 / len(self._cycles[cid])
 
     def _at_stop(self, h, pos, d):
         return self._leg[h] < len(self._legs[h]) - 1 and pos is not None and self._in_goal(h, pos, d)
@@ -332,7 +425,7 @@ class DecisionObsBuilder(ObservationBuilder):
                 break
             back = ex[0]
             p = get_new_position(p, back)
-            o = self._occ.get(p)
+            o = self._occ_at(p, back)
             if o is not None and self._dirs[o] == (back + 2) % 4:
                 cnt += 1
         return cnt
@@ -366,6 +459,8 @@ class DecisionObsBuilder(ObservationBuilder):
             default = 2
         out[DEFAULT_IDX] = default
         out[TIME_IDX] = self._t
+        if handle in self._doomed:
+            decision = False  # stuck for good: nothing left to decide
         if not decision:
             return out
 
@@ -416,10 +511,15 @@ class DecisionObsBuilder(ObservationBuilder):
             s[21] = s[7]
         s[24] = min(1.0, n_skip / 4.0)
         s[25] = min(1.0, d_goal / 200.0)
+        # global congestion state (lets the shared critic anticipate network-wide outcomes)
+        s[26] = self._frac_doomed
+        s[27] = self._frac_stopped
+        s[28] = self._frac_ready
+        s[29] = float(len(ex) > 1 or s[5] > 0)  # this decision commits the train to a branch / segment
         # ---- cell ahead (single exit): occupied, and by a train that is not moving / coming towards us
         if st != TrainState.READY_TO_DEPART and len(ex) == 1:
             nxt = get_new_position(pos, ex[0])
-            o = self._occ.get(nxt)
+            o = self._occ_at(nxt, ex[0])
             if o is not None and o != handle:
                 s[22] = 1.0
                 s[23] = float(self._ahead_blocking(handle, nxt, ex[0]))
@@ -448,7 +548,8 @@ class DecisionObsBuilder(ObservationBuilder):
         dmin = min(finite) if finite else 0.0
         tfin = [v for v in tdists.values() if np.isfinite(v)]
         tmin = min(tfin) if tfin else 0.0
-        H = self.horizon_ready if st == TrainState.READY_TO_DEPART else self.horizon
+        # entering a branch / single-track segment: look as far ahead as a departing train does
+        H = self.horizon_ready if (st == TrainState.READY_TO_DEPART or s[4] > 0 or s[5] > 0) else self.horizon
         for b, (bp, bd, prev) in branches.items():
             if prev is None:  # off-map: the "previous" cell is the one behind the start cell
                 prev = get_new_position(bp, (bd + 2) % 4)

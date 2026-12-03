@@ -12,6 +12,28 @@ ECML2026 reward facts (flatland-rl 4.2.6, verified empirically):
 So the learnable decisions are: depart now or wait, which branch at a switch, and whether to hold before a switch.
 Everything else is "keep moving".
 
+## v4: deadlocks and cooperative credit (2026-12-03)
+Diagnosing v3 (it 74) showed few forced stops but mass gridlock. On t03, 107 of 118 trains ended stopped:
+8 head-on pairs on single track, with queues behind them. Changes:
+- **Deadlock detection** (obs builder, every step). Trains cannot reverse, so the greatest set of trains whose every exit is
+  blocked by trains of the same set can never move again. Broken-down trains are excluded because they recover.
+  Occupancy uses flatland's resources, so trains crossing at right angles on level-free crossings (bridges) do not conflict.
+  Verified on 3 envs: no train marked stuck ever moved again. All cycles were head-on pairs.
+  Each stuck train is mapped to the root cycle it waits on.
+- **Potential**: a stuck train immediately gets its end-of-episode loss (target-not-reached at T plus its remaining stops),
+  instead of about 1000 steps later.
+- **Cooperative credit (`--blame 0.5`)**: the trains forming a deadlock cycle also carry blame x their share of the loss of
+  every train trapped behind it. This part is kept at the end of the episode, so it is a real cost, not shaping.
+  The score sums over all trains, so one train waiting (its own delay) must beat many trains stuck.
+- **Observation (90 features)**:
+  - Each branch shows the distance to the first stuck train and the number of stuck trains on its path.
+  - Global features: fraction stuck, fraction stopped, and fraction waiting to depart. These let the shared critic anticipate network-wide outcomes.
+  - A flag marks decisions that commit to a branch or segment. Those decisions scan 120 cells instead of 48.
+  - Stuck trains get no decisions, which removes useless samples.
+- **Long horizon**: gamma 0.9995 and lambda 0.98, so the horizon is about a whole episode. The potential is an analytic estimate of each train's
+  end-of-episode loss, and the critic learns the remainder.
+- The tag is `ppo4`.
+
 ## v3: flatland-rl 4.3.0 (2026-12-03)
 The post-competition round (flatland-benchmarks #668 / PR #694) is planned on flatland-rl 4.3.0, and 4.3.0 changes the rewards.
 Verified empirically on our envs:
@@ -72,14 +94,14 @@ The v2 obs/model are not compatible with v1 checkpoints. v2 trains under tag `pp
 # 1. env pools (s2/s3 take a while; training can start once s0/s1 exist)
 python -m reinforcement_learning.ppo.make_pool --workers 14
 
-# 2. train on flatland 4.3 (log: train_ppo3.log, ckpts: checkpoint_ppo3*.pt; VAL lines = argmax validation)
+# 2. train on flatland 4.3 (log: train_ppo4.log, ckpts: checkpoint_ppo4*.pt; VAL lines = argmax validation)
 #    14 workers use ~13 GB RAM; --min_free_gb stops cleanly if memory runs low
 PYTHONPATH=. .venv43/bin/python -m reinforcement_learning.ppo.train_ppo --workers 14 --episodes_per_iter 20 --iters 3000 \
-  2>&1 | tee -a reinforcement_learning/ppo/train_ppo3.out
+  2>&1 | tee -a reinforcement_learning/ppo/train_ppo4.out
 #    resume: add --resume
 
 # 3. local evaluation on test-like envs (36-532 agents)
-PYTHONPATH=. PPO_THREADS=1 PPO_CHECKPOINT=reinforcement_learning/ppo/checkpoint_ppo3_best.pt \
+PYTHONPATH=. PPO_THREADS=1 PPO_CHECKPOINT=reinforcement_learning/ppo/checkpoint_ppo4_best.pt \
 .venv43/bin/python -m tools.evaluate --policy reinforcement_learning.ppo.model.PPOPolicy \
   --obs reinforcement_learning.ppo.obs.DecisionObsBuilder --envs "reinforcement_learning/testlike/*.pkl" --workers 10
 

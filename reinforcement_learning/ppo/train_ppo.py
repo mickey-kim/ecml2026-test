@@ -8,7 +8,12 @@ with route = remaining distance via the remaining intermediate stops (obs builde
   * can still arrive before T     -> late-arrival penalty  max(0, t + route - latest_arrival)
   * on map, cannot arrive         -> target-not-reached    max(100, t + route - latest_arrival) + 50 per remaining stop
   * off map, cannot arrive        -> min(that, cancellation 5 * shortest travel time + 50 per stop)
-  + 50 per intermediate stop already skipped; capped at T like the score. At the last step Phi is set to 0 because the env pays the real penalty then.
+  + 50 per intermediate stop already skipped; capped at T like the score.
+  * deadlocked (obs builder: can never move again) -> target-not-reached at T, immediately.
+Cooperative credit ("blame", --blame 0.5): trains that form a deadlock cycle also carry blame x (their share of)
+the loss of every train trapped behind that deadlock, and this part is *kept* at the end of the episode (a real
+cost, not shaping). A train that blocks a single track therefore pays for the queue it creates, so the policy
+learns that one train waiting (own delay) is better than many trains stuck (the score sums all trains). At the last step Phi is set to 0 because the env pays the real penalty then.
 The shaping is *not* multiplied by gamma: with gamma < 1, gamma*Phi' - Phi contains -(1-gamma)*Phi > 0
 for late agents, which paid them for waiting (the bug of the first run). Phi' - Phi telescopes to a constant
 per agent, and the residual discount bias only penalises time spent in bad (negative-Phi) states.
@@ -105,7 +110,7 @@ def run_episode(job):
                                                 agent_initial, STOP_PENALTY)
     from reinforcement_learning.ppo.model import to_env_actions, wait_env_action, HoldTracker
 
-    env_path, state_dict, seed, gamma, lam, shaping, deterministic = job
+    env_path, state_dict, seed, gamma, lam, shaping, deterministic, blame = job
     model = _W["model"]
     model.load_state_dict(state_dict)
     rng = np.random.default_rng(seed)
@@ -128,24 +133,41 @@ def run_episode(job):
     cancel = np.array([5.0 * _dist(h, *inits[h]) for h in range(n)])
     n_stops = np.array([len(a.waypoints) - 2 for a in agents])
 
-    def phi(h):
-        """-(terminal penalty if the train now drove straight on via its remaining stops) / 100."""
+    def own_pen(h):
+        """Terminal penalty agent h would get if it drove on via its remaining stops (0 when done)."""
         a = agents[h]
         if a.state == TrainState.DONE:
             return 0.0
         t = env._elapsed_steps
         route, n_rem, n_skip = ob.route_info(h)
         on_map = a.state.is_on_map_state()
-        late = t + route - a.latest_arrival
         pen = STOP_PENALTY * n_skip
-        if t + route <= T:
-            pen += max(0.0, late)
+        if h in ob._doomed:
+            # stuck for good: target-not-reached at the end, remaining stops lost
+            pen += max(100.0, T + route - a.latest_arrival) + STOP_PENALTY * n_rem
+        elif t + route <= T:
+            pen += max(0.0, t + route - a.latest_arrival)
         else:
             # cannot arrive: target-not-reached (or cancellation if still off map); remaining stops are lost too
-            pen += max(100.0, late) + STOP_PENALTY * n_rem
+            pen += max(100.0, t + route - a.latest_arrival) + STOP_PENALTY * n_rem
             if not on_map:
                 pen = min(pen, cancel[h] + STOP_PENALTY * n_stops[h])
-        return -min(pen, T) / 100.0
+        return min(pen, T)
+
+    def blame_pen(h):
+        """Share of the loss of trains trapped behind a deadlock that agent h is a root cause of."""
+        if blame <= 0.0:
+            return 0.0
+        fol, share = ob.blame_followers(h)
+        return min(blame * share * sum(own_pen(j) for j in fol), T) if fol else 0.0
+
+    def phi(h):
+        return -(own_pen(h) + blame_pen(h)) / 100.0
+
+    def phi_end(h):
+        # the env pays the agent's own terminal penalty at the end; the blame is not paid by the env,
+        # so it stays in the potential (i.e. it is a real cost for the agent, not just shaping)
+        return -blame_pen(h) / 100.0
 
     # per-agent chains of transitions
     chains = [[] for _ in range(n)]  # each: [obs, mask, act, logp, value, R, disc, done]
@@ -191,7 +213,7 @@ def run_episode(job):
                 continue
             r = r_env / 100.0
             if shaping:
-                new_phi = 0.0 if all_done else phi(h)  # the env pays the real terminal penalty at the end
+                new_phi = phi_end(h) if all_done else phi(h)
                 r += new_phi - phis[h]
                 phis[h] = new_phi
             p[5] += p[6] * r
@@ -254,8 +276,10 @@ def main():
     ap.add_argument("--episodes_per_iter", type=int, default=20)
     ap.add_argument("--iters", type=int, default=3000)
     ap.add_argument("--lr", type=float, default=3e-4)
-    ap.add_argument("--gamma", type=float, default=0.999)
-    ap.add_argument("--lam", type=float, default=0.97)
+    ap.add_argument("--gamma", type=float, default=0.9995, help="~2000-step horizon = whole episode")
+    ap.add_argument("--lam", type=float, default=0.98)
+    ap.add_argument("--blame", type=float, default=0.5,
+                    help="share of trapped followers' loss charged to the trains forming the deadlock")
     ap.add_argument("--clip", type=float, default=0.2)
     ap.add_argument("--ent", type=float, default=0.03, help="initial entropy coefficient")
     ap.add_argument("--ent_final", type=float, default=0.005, help="entropy coefficient after annealing")
@@ -266,7 +290,7 @@ def main():
     ap.add_argument("--no_shaping", action="store_true")
     ap.add_argument("--stage", type=int, default=None, help="force start stage")
     ap.add_argument("--resume", action="store_true")
-    ap.add_argument("--tag", default="ppo3")
+    ap.add_argument("--tag", default="ppo4")
     ap.add_argument("--min_free_gb", type=float, default=8.0, help="stop cleanly if available RAM drops below this")
     args = ap.parse_args()
 
@@ -307,7 +331,7 @@ def main():
                 break
             sd = {k: v.detach().cpu() for k, v in model.state_dict().items()}
             jobs = [(sample_env(stage_idx, rng, val_set), sd, rng.randrange(1 << 30), args.gamma, args.lam,
-                     not args.no_shaping, False)
+                     not args.no_shaping, False, args.blame)
                     for _ in range(args.episodes_per_iter)]
             results = pool.map(run_episode, jobs, chunksize=1)
             batches = [b for b, _ in results if b is not None]
@@ -363,7 +387,7 @@ def main():
             if args.val_every and val_files and (it + 1) % args.val_every == 0:
                 tv = time.time()
                 sd = {k: v.detach().cpu() for k, v in model.state_dict().items()}
-                vjobs = [(f, sd, 7, args.gamma, args.lam, False, True) for f in val_files]
+                vjobs = [(f, sd, 7, args.gamma, args.lam, False, True, 0.0) for f in val_files]
                 vstats = [st for _, st in pool.map(run_episode, vjobs, chunksize=1)]
                 vscore = float(np.mean([v["score"] for v in vstats]))
                 varr = float(np.mean([v["arrived"] for v in vstats]))

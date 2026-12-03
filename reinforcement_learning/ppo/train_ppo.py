@@ -10,7 +10,11 @@ with route = remaining distance via the remaining intermediate stops (obs builde
   * off map, cannot arrive        -> min(that, cancellation 5 * shortest travel time + 50 per stop)
   + 50 per intermediate stop already skipped; capped at T like the score.
   * deadlocked (obs builder: can never move again) -> target-not-reached at T, immediately.
-Cooperative credit ("blame", --blame 0.5): trains that form a deadlock cycle also carry blame x (their share of)
+Idle cost (--idle_cost 0.2): a real cost per step for standing still with nothing to wait for (ready but not
+departing, or stopped while not stuck and not dwelling at a stop before its departure time). Without it,
+waiting is free until a train is late, and the policy learned to park trains with a free path ahead.
+
+Cooperative credit ("blame", --blame 0.2): trains that form a deadlock cycle also carry blame x (their share of)
 the loss of every train trapped behind that deadlock, and this part is *kept* at the end of the episode (a real
 cost, not shaping). A train that blocks a single track therefore pays for the queue it creates, so the policy
 learns that one train waiting (own delay) is better than many trains stuck (the score sums all trains). At the last step Phi is set to 0 because the env pays the real penalty then.
@@ -108,9 +112,9 @@ def run_episode(job):
     from flatland.envs.step_utils.states import TrainState
     from reinforcement_learning.ppo.obs import (DecisionObsBuilder, OBS_DIM, N_POLICY_ACTIONS, DEFAULT_IDX,
                                                 agent_initial, STOP_PENALTY)
-    from reinforcement_learning.ppo.model import to_env_actions, wait_env_action, HoldTracker
+    from reinforcement_learning.ppo.model import to_env_actions, wait_env_action, HoldTracker, select_deterministic
 
-    env_path, state_dict, seed, gamma, lam, shaping, deterministic, blame = job
+    env_path, state_dict, seed, gamma, lam, shaping, deterministic, blame, idle_cost = job
     model = _W["model"]
     model.load_state_dict(state_dict)
     rng = np.random.default_rng(seed)
@@ -164,6 +168,20 @@ def run_episode(job):
     def phi(h):
         return -(own_pen(h) + blame_pen(h)) / 100.0
 
+    def idle(h):
+        """Standing still with nothing to wait for: ready to depart (always past earliest departure) or
+        stopped on the map, but not stuck for good and not dwelling at a served stop before its departure time."""
+        a = agents[h]
+        st = a.state
+        if st != TrainState.READY_TO_DEPART and st != TrainState.STOPPED:
+            return False
+        if h in ob._doomed:
+            return False
+        ed = ob._served_ed[h]
+        if ed is not None and env._elapsed_steps < ed:
+            return False
+        return True
+
     def phi_end(h):
         # the env pays the agent's own terminal penalty at the end; the blame is not paid by the env,
         # so it stays in the potential (i.e. it is a real cost for the agent, not just shaping)
@@ -190,7 +208,7 @@ def run_episode(job):
             with torch.no_grad():
                 logits, values = model(o, m)
                 dist = torch.distributions.Categorical(logits=logits)
-                pa = logits.argmax(-1) if deterministic else dist.sample()
+                pa = select_deterministic(logits) if deterministic else dist.sample()
                 logp = dist.log_prob(pa)
             pa_np = pa.numpy()
             actions[dec] = to_env_actions(pa_np, obs[dec])
@@ -212,6 +230,8 @@ def run_episode(job):
                     phis[h] = phi(h)
                 continue
             r = r_env / 100.0
+            if idle_cost > 0.0 and idle(h):
+                r -= idle_cost / 100.0  # real cost: early arrival earns nothing, but idling clogs the network
             if shaping:
                 new_phi = phi_end(h) if all_done else phi(h)
                 r += new_phi - phis[h]
@@ -278,7 +298,10 @@ def main():
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--gamma", type=float, default=0.9995, help="~2000-step horizon = whole episode")
     ap.add_argument("--lam", type=float, default=0.98)
-    ap.add_argument("--blame", type=float, default=0.5,
+    ap.add_argument("--idle_cost", type=float, default=0.2,
+                    help="cost per step of standing still with nothing to wait for (late arrival costs 1 per step)")
+    ap.add_argument("--init", default=None, help="initialise model weights from this checkpoint (fresh optimiser/iter)")
+    ap.add_argument("--blame", type=float, default=0.2,
                     help="share of trapped followers' loss charged to the trains forming the deadlock")
     ap.add_argument("--clip", type=float, default=0.2)
     ap.add_argument("--ent", type=float, default=0.03, help="initial entropy coefficient")
@@ -290,7 +313,7 @@ def main():
     ap.add_argument("--no_shaping", action="store_true")
     ap.add_argument("--stage", type=int, default=None, help="force start stage")
     ap.add_argument("--resume", action="store_true")
-    ap.add_argument("--tag", default="ppo4")
+    ap.add_argument("--tag", default="ppo5")
     ap.add_argument("--min_free_gb", type=float, default=8.0, help="stop cleanly if available RAM drops below this")
     args = ap.parse_args()
 
@@ -309,6 +332,10 @@ def main():
         print(f"resumed {ckpt_path} stage={stage_idx} iter={it0} best_val={best_val:.3f}")
     else:
         best_val = -1e9
+        if args.init:
+            ck = torch.load(args.init, map_location=device, weights_only=False)
+            model.load_state_dict(ck["model"])
+            print(f"initialised weights from {args.init}")
     if args.stage is not None:
         stage_idx = args.stage
 
@@ -331,7 +358,7 @@ def main():
                 break
             sd = {k: v.detach().cpu() for k, v in model.state_dict().items()}
             jobs = [(sample_env(stage_idx, rng, val_set), sd, rng.randrange(1 << 30), args.gamma, args.lam,
-                     not args.no_shaping, False, args.blame)
+                     not args.no_shaping, False, args.blame, args.idle_cost)
                     for _ in range(args.episodes_per_iter)]
             results = pool.map(run_episode, jobs, chunksize=1)
             batches = [b for b, _ in results if b is not None]
@@ -387,7 +414,7 @@ def main():
             if args.val_every and val_files and (it + 1) % args.val_every == 0:
                 tv = time.time()
                 sd = {k: v.detach().cpu() for k, v in model.state_dict().items()}
-                vjobs = [(f, sd, 7, args.gamma, args.lam, False, True, 0.0) for f in val_files]
+                vjobs = [(f, sd, 7, args.gamma, args.lam, False, True, 0.0, 0.0) for f in val_files]
                 vstats = [st for _, st in pool.map(run_episode, vjobs, chunksize=1)]
                 vscore = float(np.mean([v["score"] for v in vstats]))
                 varr = float(np.mean([v["arrived"] for v in vstats]))

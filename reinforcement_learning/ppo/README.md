@@ -12,6 +12,17 @@ ECML2026 reward facts (flatland-rl 4.2.6, verified empirically):
 So the learnable decisions are: depart now or wait, which branch at a switch, and whether to hold before a switch.
 Everything else is "keep moving".
 
+## v5: idle cost, softer blame, two-stage argmax (2026-12-03)
+Diagnosing v4 (it 74 best) showed no deadlocks but parked trains. On a 118-train env, 25 to 46 trains stood still with a free
+path ahead for hundreds of steps, and 34 trains never departed. Their action probabilities were about wait-short 0.37,
+wait-long 0.45, forward 0.16. Waiting is free until a train is late, and moving risked a deadlock plus blame.
+- `--idle_cost 0.2`: a real cost per step for standing still with nothing to wait for. This covers trains ready but not departing, and trains
+  stopped while not stuck and not dwelling at a served stop before its departure time. Late arrival costs 1 per step.
+- `--blame 0.2`, down from 0.5: less over-caution.
+- Two-stage deterministic action: first wait vs go on summed probabilities, then the best action in that group. This applies to the
+  submission policy and to validation. Two WAIT actions can no longer outvote a single clear branch.
+- The observation is unchanged from v4, so `--init <ppo4 ckpt>` can warm-start. The tag is `ppo5`. v4 results are in `runs/ppo4/`.
+
 ## v4: deadlocks and cooperative credit (2026-12-03)
 Diagnosing v3 (it 74) showed few forced stops but mass gridlock. On t03, 107 of 118 trains ended stopped:
 8 head-on pairs on single track, with queues behind them. Changes:
@@ -94,14 +105,14 @@ The v2 obs/model are not compatible with v1 checkpoints. v2 trains under tag `pp
 # 1. env pools (s2/s3 take a while; training can start once s0/s1 exist)
 python -m reinforcement_learning.ppo.make_pool --workers 14
 
-# 2. train on flatland 4.3 (log: train_ppo4.log, ckpts: checkpoint_ppo4*.pt; VAL lines = argmax validation)
+# 2. train on flatland 4.3 (log: train_ppo5.log, ckpts: checkpoint_ppo5*.pt; VAL lines = argmax validation)
 #    14 workers use ~13 GB RAM; --min_free_gb stops cleanly if memory runs low
 PYTHONPATH=. .venv43/bin/python -m reinforcement_learning.ppo.train_ppo --workers 14 --episodes_per_iter 20 --iters 3000 \
-  2>&1 | tee -a reinforcement_learning/ppo/train_ppo4.out
+  2>&1 | tee -a reinforcement_learning/ppo/train_ppo5.out
 #    resume: add --resume
 
 # 3. local evaluation on test-like envs (36-532 agents)
-PYTHONPATH=. PPO_THREADS=1 PPO_CHECKPOINT=reinforcement_learning/ppo/checkpoint_ppo4_best.pt \
+PYTHONPATH=. PPO_THREADS=1 PPO_CHECKPOINT=reinforcement_learning/ppo/checkpoint_ppo5_best.pt \
 .venv43/bin/python -m tools.evaluate --policy reinforcement_learning.ppo.model.PPOPolicy \
   --obs reinforcement_learning.ppo.obs.DecisionObsBuilder --envs "reinforcement_learning/testlike/*.pkl" --workers 10
 

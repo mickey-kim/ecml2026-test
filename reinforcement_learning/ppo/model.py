@@ -62,6 +62,17 @@ class ActorCritic(nn.Module):
         return logits, value
 
 
+def select_deterministic(logits: torch.Tensor) -> torch.Tensor:
+    """Two-stage argmax: first wait vs go (summed probabilities, so two WAIT actions cannot outvote a single
+    clear branch), then the most likely action within the chosen group."""
+    p = torch.softmax(logits, -1)
+    p_wait = p[:, :N_WAIT].sum(-1)
+    p_go = p[:, N_WAIT:].sum(-1)
+    best_wait = p[:, :N_WAIT].argmax(-1)
+    best_go = p[:, N_WAIT:].argmax(-1) + N_WAIT
+    return torch.where(p_go >= p_wait, best_go, best_wait)
+
+
 def wait_env_action(obs_row: np.ndarray) -> int:
     """WAIT -> DO_NOTHING when off-map ready (obs[1]), else STOP_MOVING."""
     return DO_NOTHING if obs_row[1] > 0.5 else STOP
@@ -137,7 +148,7 @@ class PPOPolicy:
             m = torch.from_numpy(obs[dec, OBS_DIM:OBS_DIM + N_POLICY_ACTIONS])
             logits, _ = self.model(o, m)
             if self.deterministic:
-                pa = logits.argmax(-1).numpy()
+                pa = select_deterministic(logits).numpy()
             else:
                 pa = torch.distributions.Categorical(logits=logits).sample().numpy()
             actions[dec] = to_env_actions(pa, obs[dec])

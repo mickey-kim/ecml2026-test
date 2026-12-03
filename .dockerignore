@@ -1,2 +1,4 @@
 /reinforcement_learning/curriculum/curriculum/
-/outputs//reinforcement_learning/testlike/
+/outputs/
+/reinforcement_learning/testlike/
+/reinforcement_learning/ppo/pool/

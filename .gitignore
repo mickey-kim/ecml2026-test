@@ -177,3 +177,12 @@ cython_debug/
 
 /reinforcement_learning/curriculum/curriculum/
 /outputs/
+
+# PPO training artifacts (only the submitted checkpoint_ppo.pt is tracked)
+reinforcement_learning/ppo/pool/
+reinforcement_learning/ppo/checkpoint_*.pt
+!reinforcement_learning/ppo/checkpoint_ppo.pt
+reinforcement_learning/ppo/*.log
+reinforcement_learning/ppo/*.out
+reinforcement_learning/testlike/
+reinforcement_learning/ppo/*.out~
